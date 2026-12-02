@@ -906,12 +906,22 @@ run;
 
  
 proc sql;
-create table tmplib3.TT_analytic_prev_cl_sens_nw_m as
-select a.*, b.com, b.comsize, b.n_pracs, b.n_pats 
+create table test as
+select a.*, b.com, b.year as year_c, b.month as month_c, b.comsize, b.n_pracs, b.n_pats 
 from tmplib3.TT_analytic_prev_sens_nw_m a left join der.prov_clinics_v2 b
 on year(a.time0)=b.year and month(a.time0)=b.month and a.prac_studyid_rev=b.prac_studyid_rev
 order by a.studyid_rev, a.time0;
 quit; 
+
+
+proc sql;
+create table tmplib3.TT_analytic_prev_cl_sens_nw_m as
+select a.*, b.clnt_ha, b.clnt_hsda, b.clnt_lha 
+from test a left join der.lha_yr b
+on year(a.time0)=b.year and a.studyid_rev=b.studyid_rev
+order by a.studyid_rev, a.time0;
+quit; 
+
 
 
 

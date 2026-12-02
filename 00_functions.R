@@ -27,7 +27,7 @@ library(randomForest)
 library(data.table)
 
 
-ps_model_wt <- function(dat, exposure = "trt", trunc_low = 0.01, trunc_high = 0.99,
+ps_model_wt <- function(dat, exposure = "trt", trunc_low = 0, trunc_high = 0.99, maxit = 100,
                         out_vars, clust_vars,
                         baselinevars = c("sexM", "age_lt30", "age_30_39",
                                          "age_40_49", "age_ge50", "rural",
@@ -55,7 +55,7 @@ ps_model_wt <- function(dat, exposure = "trt", trunc_low = 0.01, trunc_high = 0.
   levels_exp <- levels(model_data[[exposure]])
 
   # Fit multinomial PS model
-  ps_fit <- multinom(formula_ps, data = model_data, trace = FALSE)
+  ps_fit <- multinom(formula_ps, data = model_data, trace = FALSE, maxit = maxit, MaxNWts = 1e5)
   ps_probs <- predict(ps_fit, type = "probs")
 
   ps_probs <- matrix(ps_probs, ncol = length(levels_exp))
@@ -78,13 +78,7 @@ ps_model_wt <- function(dat, exposure = "trt", trunc_low = 0.01, trunc_high = 0.
   model_data$wt_trunc <- pmin(pmax(model_data$wt_stab, p_low), p_high)
 
   # Truncate weights
-  ps_probs_trunc <- as.data.frame(
-    lapply(ps_probs, function(x) {
-      p_low  <- quantile(x, trunc_low)
-      p_high <- quantile(x, trunc_high)
-      pmin(pmax(x, p_low), p_high)
-    })
-  )
+  ps_probs_trunc <- apply(ps_probs, 2, function(x) pmin(pmax(x, quantile(x, trunc_low)), quantile(x, trunc_high)))
 
   p_low <- quantile(model_data$ps, trunc_low)
   p_high <- quantile(model_data$ps, trunc_high)
@@ -104,7 +98,7 @@ ps_model_wt <- function(dat, exposure = "trt", trunc_low = 0.01, trunc_high = 0.
 
 
 ps_model_lasso <- function(dat, exposure = "trt",
-                           trunc_low  = 0.01, trunc_high = 0.99,
+                           trunc_low  = 0, trunc_high = 0.99,
                            out_vars, clust_vars,
                            baselinevars,
                            continuous_vars = c("ddose_prev", "year", "ret_length"),
@@ -472,7 +466,7 @@ make_love_row_v1 <- function(ps_rds, bvars, var_labels, clustered = FALSE,
 
 expand_person_period <- function(Dat, time_var, event_var, interval_length = 7){
   Dat <- Dat %>%
-    mutate(max_int = ceiling(.data[[time_var]] / interval_length))
+    mutate(max_int = pmax(1, ceiling(.data[[time_var]] / interval_length)))
   
   Dat_expanded <- Dat %>%
     tidyr::uncount(weights = max_int, .id = "interval", .remove = FALSE) %>%
@@ -486,490 +480,84 @@ expand_person_period <- function(Dat, time_var, event_var, interval_length = 7){
 
 
 
-predict_cuminc <- function(Dat_expanded, trt_var, covs, horizons,
-                              cluster_var, samples = 1000, conf_int = TRUE,
-                              ref_group = "no reversion", wt_type="wt_trunc") {
+# Standardized cumulative incidence from a weighted pooled logistic model
+# - every episode gets a predicted hazard for every interval up to the horizon
+# - survival is multiplied within each episode, then averaged over episodes
+# - point estimates from the fitted coefficients; 95% CIs from coefficient draws
+# - horizon h is read at interval h %/% interval_length (e.g. 30 -> day 28, 365 -> day 364 for 14-day intervals)
+predict_cuminc_fixed <- function(Dat_expanded, trt_var, covs, horizons,
+                                 cluster_var, samples = 499, conf_int = TRUE,
+                                 ref_group = "no reversion", wt_type = "wt_trunc",
+                                 interval_length = 14) {
   
-  # Formula for pooled logistic regression
-  covs1 <- paste0(c(trt_var, "ns(interval, df = 3)", covs), collapse = "+")
-  plr_formula <- as.formula(paste("event ~", covs1))
+  covs <- covs[sapply(covs, function(v) length(unique(Dat_expanded[[v]])) > 1)]
   
-  # Fit GLM
-  model <- glm(plr_formula, data = Dat_expanded,
-               family = binomial(), weights = Dat_expanded[[wt_type]])
-  
-  # Cluster-robust covariance
-  V <- sandwich::vcovCL(model, cluster = Dat_expanded[[cluster_var]], type = NULL,
-                        sandwich = TRUE, fix = FALSE)
-  
+  plr_formula <- as.formula(paste("event ~", paste(c(trt_var, "ns(interval, df = 3)", covs), collapse = " + ")))
+  model <- glm(plr_formula, data = Dat_expanded, family = quasibinomial(),
+               weights = Dat_expanded[[wt_type]])
+  V     <- sandwich::vcovCL(model, cluster = Dat_expanded[[cluster_var]], type = NULL,
+                            sandwich = TRUE, fix = FALSE)
   coefs <- coef(model)
   
-  # Function to calculate risk at a given horizon
-  risk_fun <- function(coefs, horizon) {
-    nd <- Dat_expanded %>% filter(stop <= horizon)
-    
-    risks <- lapply(unique(Dat_expanded[[trt_var]]), function(trt_level) {
-      nd_trt <- nd
-      nd_trt[[trt_var]] <- trt_level
-      
-      mm_trt <- model.matrix(delete.response(terms(model)), nd_trt)
-      p_trt <- plogis(mm_trt %*% coefs)
-      nd_trt$p_event <- p_trt
-      
-      df_pred <- nd_trt %>%
-        group_by(.data[[cluster_var]]) %>%
-        summarise(surv = prod(1 - p_event), .groups = "drop") %>%
-        mutate(risk = 1 - surv)
-      
-      tibble(trt = trt_level, horizon = horizon, risk = mean(df_pred$risk))
+  trt_levels <- levels(factor(Dat_expanded[[trt_var]]))
+  
+  # one row per episode x interval 1..K, baseline covariates
+  base <- Dat_expanded[Dat_expanded$interval == 1, c(trt_var, covs)]
+  n    <- nrow(base)
+  K    <- max(horizons) %/% interval_length
+  grid <- base[rep(seq_len(n), times = K), , drop = FALSE]
+  grid$interval <- rep(seq_len(K), each = n)
+  
+  X <- lapply(trt_levels, function(lvl) {
+    grid[[trt_var]] <- factor(lvl, levels = trt_levels)
+    model.matrix(delete.response(terms(model)), data = grid, xlev = model$xlevels)
+  })
+  names(X) <- trt_levels
+  
+  k_h <- horizons %/% interval_length
+  
+  risk_fun <- function(b) {
+    out <- lapply(trt_levels, function(lvl) {
+      haz  <- matrix(plogis(X[[lvl]] %*% b), nrow = n)
+      surv <- haz
+      surv[, 1] <- 1 - haz[, 1]
+      if (K > 1) for (k in 2:K) surv[, k] <- surv[, k - 1] * (1 - haz[, k])
+      data.frame(trt = lvl, horizon = horizons, risk = 1 - colMeans(surv)[k_h])
     })
-    
-    bind_rows(risks)
+    do.call(rbind, out)
   }
   
-  # Point estimates
-  point <- bind_rows(lapply(horizons, function(h) risk_fun(coefs, h)))
+  point <- risk_fun(coefs)
+  if (!conf_int) return(list(risks = as_tibble(point)))
   
-  if(!conf_int) return(point)
+  draws <- tryCatch(mvtnorm::rmvnorm(samples, mean = coefs, sigma = V),
+                    error = function(e) mvtnorm::rmvnorm(samples, mean = coefs,
+                                                         sigma = as.matrix(Matrix::nearPD((V + t(V)) / 2)$mat)))
+  sim_df <- bind_rows(lapply(seq_len(samples), function(s) risk_fun(draws[s, ])), .id = "sim")
   
-  # Simulate coefficient draws for CI
-  sim_coefs <- mvtnorm::rmvnorm(n = samples, mean = coefs, sigma = V)
-  
-  sim_list <- lapply(seq_len(nrow(sim_coefs)), function(i) {
-    bind_rows(lapply(horizons, function(h) risk_fun(sim_coefs[i,], h)))
-  })
-  sim_df <- bind_rows(sim_list, .id = "sim")
-  
-  # Risk CI
   risk_ci <- sim_df %>%
     group_by(trt, horizon) %>%
-    summarise(
-      risk_lower = quantile(risk, 0.025),
-      risk_upper = quantile(risk, 0.975),
-      risk = mean(risk),  # point estimate from simulation
-      .groups = "drop"
-    )
+    summarise(risk_lower = quantile(risk, 0.025), risk_upper = quantile(risk, 0.975), .groups = "drop") %>%
+    left_join(point, by = c("trt", "horizon"))
   
-  # Reference group
-  if(is.null(ref_group)) {
-    ref_group <- levels(factor(Dat_expanded[[trt_var]]))[1]
-  }
-  
-  # Compute RD and RR in each simulation
-  sim_contrasts <- sim_df %>%
-    group_by(sim, horizon) %>%
-    mutate(ref_risk = risk[trt == ref_group]) %>%
+  point_rd <- point %>%
+    group_by(horizon) %>%
+    mutate(RD = risk - risk[trt == ref_group], RR = risk / risk[trt == ref_group]) %>%
+    ungroup() %>%
     filter(trt != ref_group) %>%
-    mutate(
-      RD = risk - ref_risk,
-      RR = risk / ref_risk
-    )
+    select(trt, horizon, RD, RR)
   
-  # Summarise RD and RR
-  contrast_ci <- sim_contrasts %>%
-    group_by(trt, horizon) %>%
-    summarise(
-      RD_lower = quantile(RD, 0.025),
-      RD_upper = quantile(RD, 0.975),
-      RD = mean(RD),
-      RR_lower = quantile(RR, 0.025),
-      RR_upper = quantile(RR, 0.975),
-      RR = mean(RR),
-      .groups = "drop"
-    )
-  
-  list(
-    risks = risk_ci,
-    contrasts = contrast_ci,
-    ref_group = ref_group
-  )
-}
-
-
-
-predict_cuminc_rmst <- function(Dat_expanded, trt_var, covs, horizons,
-                                cluster_var, samples = 1000, conf_int = TRUE,
-                                ref_group = "no reversion", wt_type="wt_trunc",
-                                rmst_tau = 365) {
-  
-  # Formula for pooled logistic regression
-  covs1 <- paste0(c(trt_var, "ns(interval, df = 3)", covs), collapse = "+")
-  plr_formula <- as.formula(paste("event ~", covs1))
-  
-  # Fit GLM using quasibinomial to suppress fractional weight warnings
-  model <- glm(plr_formula, data = Dat_expanded,
-               family = quasibinomial(), weights = Dat_expanded[[wt_type]])
-  
-  # Cluster-robust covariance
-  V <- sandwich::vcovCL(model, cluster = Dat_expanded[[cluster_var]], type = NULL,
-                        sandwich = TRUE, fix = FALSE)
-  
-  coefs <- coef(model)
-  
-  # Function to calculate risk at a given horizon
-  risk_fun <- function(coef_draw, h) {
-    nd <- Dat_expanded %>% filter(stop <= h)
-    
-    risks <- lapply(unique(Dat_expanded[[trt_var]]), function(trt_level) {
-      nd_trt <- nd
-      nd_trt[[trt_var]] <- trt_level
-      
-      mm_trt <- model.matrix(delete.response(terms(model)), nd_trt)
-      p_trt <- plogis(mm_trt %*% coef_draw)
-      nd_trt$p_event <- p_trt
-      
-      df_pred <- nd_trt %>%
-        group_by(.data[[cluster_var]]) %>%
-        summarise(surv = prod(1 - p_event), .groups = "drop") %>%
-        mutate(risk = 1 - surv)
-      
-      tibble(trt = as.character(trt_level), horizon = h, risk = mean(df_pred$risk))
-    })
-    
-    bind_rows(risks)
-  }
-  
-  # Reference group check
-  if(is.null(ref_group)) {
-    ref_group <- as.character(unique(Dat_expanded[[trt_var]]))[1]
-  }
-  
-  # Point estimates
-  point <- bind_rows(lapply(horizons, function(h) risk_fun(coefs, h)))
-  
-  if(!conf_int) {
-    res <- list(risks = point)
-    
-    # Point estimate for RMST if requested
-    if(!is.null(rmst_tau)) {
-      if(max(horizons) < rmst_tau) stop("max(horizons) must be >= rmst_tau to compute RMST.")
-      
-      point_rmst <- point %>%
-        filter(horizon <= rmst_tau) %>%
-        group_by(trt) %>%
-        arrange(horizon) %>%
-        mutate(
-          survival = 1 - risk,
-          time_diff = horizon - dplyr::lag(horizon, default = 0),
-          area = dplyr::lag(survival, default = 1) * time_diff
-        ) %>%
-        summarise(RMST = sum(area), .groups = "drop") %>%
-        mutate(
-          ref_RMST = RMST[trt == ref_group],
-          RMST_diff = ifelse(trt == ref_group, 0, RMST - ref_RMST)
-        ) %>% dplyr::select(-ref_RMST) # <-- Explicitly namespaced to avoid MASS collision
-      
-      res$rmst <- point_rmst
-    }
-    return(res)
-  }
-  
-  # Simulate coefficient draws for CI
-  sim_coefs <- mvtnorm::rmvnorm(n = samples, mean = coefs, sigma = V)
-  
-  sim_list <- lapply(seq_len(nrow(sim_coefs)), function(i) {
-    bind_rows(lapply(horizons, function(h) risk_fun(sim_coefs[i,], h)))
-  })
-  sim_df <- bind_rows(sim_list, .id = "sim")
-  
-  # Risk CI
-  risk_ci <- sim_df %>%
-    group_by(trt, horizon) %>%
-    summarise(
-      risk_lower = quantile(risk, 0.025),
-      risk_upper = quantile(risk, 0.975),
-      risk = mean(risk),  # point estimate from simulation
-      .groups = "drop"
-    )
-  
-  # Compute RD and RR in each simulation
-  sim_contrasts <- sim_df %>%
+  contrast_ci <- sim_df %>%
     group_by(sim, horizon) %>%
-    mutate(ref_risk = risk[trt == ref_group]) %>%
+    mutate(RD = risk - risk[trt == ref_group], RR = risk / risk[trt == ref_group]) %>%
     filter(trt != ref_group) %>%
-    mutate(
-      RD = risk - ref_risk,
-      RR = risk / ref_risk
-    )
-  
-  # Summarise RD and RR
-  contrast_ci <- sim_contrasts %>%
     group_by(trt, horizon) %>%
-    summarise(
-      RD_lower = quantile(RD, 0.025),
-      RD_upper = quantile(RD, 0.975),
-      RD = mean(RD),
-      RR_lower = quantile(RR, 0.025),
-      RR_upper = quantile(RR, 0.975),
-      RR = mean(RR),
-      .groups = "drop"
-    )
+    summarise(RD_lower = quantile(RD, 0.025), RD_upper = quantile(RD, 0.975),
+              RR_lower = quantile(RR, 0.025), RR_upper = quantile(RR, 0.975), .groups = "drop") %>%
+    left_join(point_rd, by = c("trt", "horizon"))
   
-  res <- list(
-    risks = risk_ci,
-    contrasts = contrast_ci,
-    ref_group = ref_group
-  )
-  
-  # Compute RMST distribution if requested
-  if (!is.null(rmst_tau)) {
-    if (max(horizons) < rmst_tau) stop("max(horizons) must be >= rmst_tau to compute RMST.")
-    
-    sim_rmst <- sim_df %>%
-      filter(horizon <= rmst_tau) %>%
-      group_by(sim, trt) %>%
-      arrange(horizon) %>%
-      mutate(
-        survival = 1 - risk,
-        time_diff = horizon - dplyr::lag(horizon, default = 0),
-        area = dplyr::lag(survival, default = 1) * time_diff
-      ) %>%
-      summarise(RMST = sum(area), .groups = "drop")
-    
-    rmst_ci <- sim_rmst %>%
-      group_by(trt) %>%
-      summarise(
-        RMST_lower = quantile(RMST, 0.025),
-        RMST_upper = quantile(RMST, 0.975),
-        RMST = mean(RMST),
-        .groups = "drop"
-      )
-    
-    rmst_contrasts <- sim_rmst %>%
-      group_by(sim) %>%
-      mutate(ref_RMST = RMST[trt == ref_group]) %>%
-      filter(trt != ref_group) %>%
-      mutate(RMST_diff = RMST - ref_RMST) %>%
-      group_by(trt) %>%
-      summarise(
-        RMST_diff_lower = quantile(RMST_diff, 0.025),
-        RMST_diff_upper = quantile(RMST_diff, 0.975),
-        RMST_diff = mean(RMST_diff),
-        .groups = "drop"
-      )
-    
-    res$rmst <- rmst_ci
-    res$rmst_contrasts <- rmst_contrasts
-  }
-  
-  return(res)
+  list(risks = risk_ci, contrasts = contrast_ci, ref_group = ref_group, sim_data = sim_df)
 }
-
-predict_cuminc_rmst_fast <- function(Dat_expanded, trt_var, covs, horizons,
-                                     cluster_var, samples = 999, conf_int = TRUE,
-                                     ref_group = "no reversion", wt_type = "wt_trunc",
-                                     rmst_tau = 365) {
-  
-  # 1. Fit pooled logistic regression
-  covs1 <- paste0(c(trt_var, "ns(interval, df = 3)", covs), collapse = "+")
-  plr_formula <- as.formula(paste("event ~", covs1))
-  
-  model <- glm(plr_formula, data = Dat_expanded,
-               family = quasibinomial(), weights = Dat_expanded[[wt_type]])
-  
-  V <- sandwich::vcovCL(model, cluster = Dat_expanded[[cluster_var]], type = NULL,
-                        sandwich = TRUE, fix = FALSE)
-  coefs <- coef(model)
-  
-  # 2. Reference group & Factor Level Preservation
-  is_trt_factor <- is.factor(Dat_expanded[[trt_var]])
-  if (is_trt_factor) {
-    trt_levels <- levels(Dat_expanded[[trt_var]])
-  } else {
-    trt_levels <- as.character(unique(Dat_expanded[[trt_var]]))
-  }
-  
-  if (is.null(ref_group)) ref_group <- trt_levels[1]
-  
-  # 3. Pre-compute Design Matrices using data.table for extreme speed
-  dt <- as.data.table(Dat_expanded)
-  setorderv(dt, c(cluster_var, "stop")) 
-  
-  # Build a list of model matrices (one for each treatment level) ONCE.
-  mm_list <- lapply(trt_levels, function(lvl) {
-    dt_temp <- copy(dt)
-    
-    # Explicitly preserve factor levels so we don't trigger the contrasts error
-    if (is_trt_factor) {
-      dt_temp[[trt_var]] <- factor(lvl, levels = trt_levels)
-    } else {
-      dt_temp[[trt_var]] <- lvl
-    }
-    
-    # Use xlev = model$xlevels to strictly enforce the model's known factor levels
-    model.matrix(delete.response(terms(model)), data = dt_temp, xlev = model$xlevels)
-  })
-  names(mm_list) <- trt_levels
-  
-  # 4. Vectorized Risk Function (Runs strictly on pre-computed matrices)
-  fast_risk_fun <- function(coef_draw) {
-    res_list <- vector("list", length(trt_levels))
-    
-    for (i in seq_along(trt_levels)) {
-      lvl <- trt_levels[i]
-      
-      # Matrix multiplication for all observations at once
-      dt[, p_event := plogis(mm_list[[lvl]] %*% coef_draw)]
-      
-      # Fast cumulative product of survival probabilities grouped by cluster
-      dt[, cum_surv := cumprod(1 - p_event), by = cluster_var]
-      
-      # Extract mean risk at exact specified horizons
-      risks_h <- numeric(length(horizons))
-      for (j in seq_along(horizons)) {
-        h <- horizons[j]
-        risk_val <- 1 - dt[stop <= h, .(last_surv = cum_surv[.N]), by = cluster_var][, mean(last_surv)]
-        risks_h[j] <- risk_val
-      }
-      
-      res_list[[i]] <- data.table(trt = lvl, horizon = horizons, risk = risks_h)
-    }
-    rbindlist(res_list)
-  }
-  
-  # 5. Point Estimates
-  point <- fast_risk_fun(coefs)
-  
-  # Return early if no CI requested
-  if (!conf_int) {
-    res <- list(risks = as_tibble(point))
-    
-    if (!is.null(rmst_tau)) {
-      if (max(horizons) < rmst_tau) stop("max(horizons) must be >= rmst_tau to compute RMST.")
-      
-      point_rmst <- point %>%
-        filter(horizon <= rmst_tau) %>%
-        group_by(trt) %>%
-        arrange(horizon) %>%
-        mutate(
-          survival = 1 - risk,
-          time_diff = horizon - dplyr::lag(horizon, default = 0),
-          area = dplyr::lag(survival, default = 1) * time_diff
-        ) %>%
-        summarise(RMST = sum(area), .groups = "drop") %>%
-        mutate(
-          ref_RMST = RMST[trt == ref_group],
-          RMST_diff = ifelse(trt == ref_group, 0, RMST - ref_RMST)
-        ) %>% select(-ref_RMST)
-      
-      res$rmst <- point_rmst
-    }
-    return(res)
-  }
-  
-  # 6. Sequential Simulation for Confidence Intervals (Safe Mode with Fallback)
-  sim_coefs <- tryCatch({
-    # Primary Attempt: Standard multivariate normal draw
-    mvtnorm::rmvnorm(n = samples, mean = coefs, sigma = V)
-    
-  }, error = function(e) {
-    # Fallback: Matrix correction for asymmetry or non-positive-definiteness
-    warning(paste("Standard mvtnorm failed:", e$message, 
-                  "\nApplying nearest positive-definite projection to variance matrix."))
-    
-    # Force perfect symmetry
-    V_sym <- (V + t(V)) / 2
-    
-    # Project to nearest positive-definite matrix
-    V_pd <- as.matrix(Matrix::nearPD(V_sym)$mat)
-    
-    # Draw from the corrected matrix
-    mvtnorm::rmvnorm(n = samples, mean = coefs, sigma = V_pd)
-  })
-  
-  # Standard lapply - completely avoids parallel processing instability
-  sim_list <- lapply(seq_len(nrow(sim_coefs)), function(i) {
-    fast_risk_fun(sim_coefs[i, ])
-  })
-  
-  # ---> RESTORED: Combine the list into the required dataframe <---
-  sim_df <- rbindlist(sim_list, idcol = "sim")
-  
-  
-  
-  # 7. Compute Final Statistics (Standard dplyr format)
-  risk_ci <- sim_df %>%
-    group_by(trt, horizon) %>%
-    summarise(
-      risk_lower = quantile(risk, 0.025),
-      risk_upper = quantile(risk, 0.975),
-      risk = mean(risk), 
-      .groups = "drop"
-    )
-  
-  sim_contrasts <- sim_df %>%
-    group_by(sim, horizon) %>%
-    mutate(ref_risk = risk[trt == ref_group]) %>%
-    filter(trt != ref_group) %>%
-    mutate(RD = risk - ref_risk, RR = risk / ref_risk)
-  
-  contrast_ci <- sim_contrasts %>%
-    group_by(trt, horizon) %>%
-    summarise(
-      RD_lower = quantile(RD, 0.025),
-      RD_upper = quantile(RD, 0.975),
-      RD = mean(RD),
-      RR_lower = quantile(RR, 0.025),
-      RR_upper = quantile(RR, 0.975),
-      RR = mean(RR),
-      .groups = "drop"
-    )
-  
-  res <- list(
-    risks = risk_ci, 
-    contrasts = contrast_ci, 
-    ref_group = ref_group,
-    sim_data = sim_df 
-  )
-  
-  
-  # 8. Compute RMST distributions if requested
-  if (!is.null(rmst_tau)) {
-    if (max(horizons) < rmst_tau) stop("max(horizons) must be >= rmst_tau to compute RMST.")
-    
-    sim_rmst <- sim_df %>%
-      filter(horizon <= rmst_tau) %>%
-      group_by(sim, trt) %>%
-      arrange(horizon) %>%
-      mutate(
-        survival = 1 - risk,
-        time_diff = horizon - dplyr::lag(horizon, default = 0),
-        area = dplyr::lag(survival, default = 1) * time_diff
-      ) %>%
-      summarise(RMST = sum(area), .groups = "drop")
-    
-    rmst_ci <- sim_rmst %>%
-      group_by(trt) %>%
-      summarise(
-        RMST_lower = quantile(RMST, 0.025),
-        RMST_upper = quantile(RMST, 0.975),
-        RMST = mean(RMST),
-        .groups = "drop"
-      )
-    
-    rmst_contrasts <- sim_rmst %>%
-      group_by(sim) %>%
-      mutate(ref_RMST = RMST[trt == ref_group]) %>%
-      filter(trt != ref_group) %>%
-      mutate(RMST_diff = RMST - ref_RMST) %>%
-      group_by(trt) %>%
-      summarise(
-        RMST_diff_lower = quantile(RMST_diff, 0.025),
-        RMST_diff_upper = quantile(RMST_diff, 0.975),
-        RMST_diff = mean(RMST_diff),
-        .groups = "drop"
-      )
-    
-    res$rmst <- rmst_ci
-    res$rmst_contrasts <- rmst_contrasts
-  }
-  
-  return(res)
-}
-
-
-
-
 
 
 
