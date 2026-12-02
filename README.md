@@ -8,8 +8,6 @@ Study protocol:
 
 > Mondol MH, Min JE, Kurz M, Zanette M, Hossain MB, Bach P, et al. Comparative effectiveness of missed dose protocols of opioid agonist treatment in British Columbia, Canada: protocol for a population-based target trial emulation. *BMJ Open.* 2025;15(7):e098318. doi:[10.1136/bmjopen-2024-098318](https://doi.org/10.1136/bmjopen-2024-098318)
 
-Changes from the protocol are listed in eTable 8 of Supplement 1.
-
 ## Study overview
 
 We emulated two target trials of methadone reinitiation after a first interruption of **3-4 days** or **5-14 days** that occurred within 30 days of treatment initiation (BC, 01/01/2010 to 31/12/2022). The trials compared four reinitiation strategies:
@@ -26,9 +24,9 @@ The outcomes were overdose-related acute care visits (reported at 1 month) and t
 The analysis has the following steps:
 
 1. **Propensity scores.** We fitted a multinomial logistic regression (`nnet::multinom`). Stabilized weights were truncated at the 99th percentile.
-2. **Outcome model.** We fitted a weighted pooled logistic regression on 14-day person-intervals. It included treatment, a natural cubic spline of the interval (3 df), and covariates whose SMD stayed ≥0.1 after weighting (year, last daily dose, number of prior episodes).
-3. **Standardization.** For every episode, the model predicts the hazard for every interval up to the horizon under each strategy. Survival is accumulated within each episode and then averaged over episodes (`predict_cuminc_fixed()`). "1 month" is read at day 28 and "12 months" at day 364.
-4. **Inference.** Point estimates come from the fitted coefficients. The 95% compatibility intervals come from 499 draws from the multivariate normal distribution of the coefficients, using a cluster-robust variance clustered on individual.
+2. **Outcome model.** We fitted a weighted pooled logistic regression on 14-day person-intervals. It included treatment, a natural cubic spline of the interval (3 df), and covariates whose SMD stayed ≥0.1 after weighting.
+3. **Standardization.** For every episode, the model predicts the hazard for every interval up to the horizon under each strategy. Survival is accumulated within each episode and then averaged over episodes (`predict_cuminc_fixed()`).
+4. **Inference.** Point estimates come from the fitted outcome model coefficients. The 95% compatibility intervals come from 499 draws from the multivariate normal distribution of the coefficients, using a cluster-robust variance clustered on individual.
 
 ## Repository structure
 
@@ -42,7 +40,7 @@ The analysis has the following steps:
 | `03_KM_curves_met.R` | Unadjusted Kaplan-Meier curves (eFigures 3-4) and unadjusted 1- and 12-month risks |
 | `03_risk_curves_met.R` | Standardized cumulative incidence curves (Figures 2-3, curve panels) |
 | `03_forestplot_main_met.R` | Risk and risk-difference forest plots (Figures 2-3) |
-| `03_sa_tables_met.R` | eTables 4-7 (Excel and Word) |
+| `03_sa_tables_met.R` | eTables 4-7 |
 
 ## Data
 
@@ -70,9 +68,9 @@ The scripts read analytic files prepared in SAS 9.4 (cohort construction is not 
 | `TT_analytic_prev_cl_sens_nw_m.sas7bdat` | Geographic cluster analysis (includes LHA/HSDA) |
 
 The geographic cluster analysis also needs three public crosswalk files, read from `Results/`:
-- `BC_LHA_HSDA_HA_crosswalk_JM.csv`;
-- `BC_LHA_nearby_within_HSDA_JM.csv`;
-- `BC_HSDA_nearby_within_HA_JM.csv`.
+- `BC_LHA_HSDA_HA_crosswalk.csv`;
+- `BC_LHA_nearby_within_HSDA.csv`;
+- `BC_HSDA_nearby_within_HA.csv`.
 
 The commented block in `02_sa_cluster_met.R` rebuilds them from the 2018 BC health boundaries (`bcmaps`, `sf`).
 
@@ -111,41 +109,7 @@ Note: `xgboost` exports its own `slice()`, so `dplyr::slice()` is written out in
    03_sa_tables_met.R          # needs all 02_ outputs
    ```
 
-Random draws use `set.seed(2026)`. The hdPS and per-protocol steps take the longest to run.
-
-## Outputs and where they appear
-
-| Output (`RES_DIR`) | Manuscript item |
-|---|---|
-| `Tables/Table2_tr2.csv`, `Table2_tr3.csv`, `Tables/Max_SMD_Before_After_Weighting.xlsx` | Table 2, eTable 2 |
-| `Figures/smd_love_plots_tr2.jpg`, `smd_love_plots_tr3.jpg` | eFigure 2 |
-| `Tables/main_results_1m_12m.csv` | Results text, Abstract |
-| `Figures/Figure2_OD_RD.jpg`, `Figures/Adjusted_Risk_OD_Combined.jpg` | Figure 2 |
-| `Figures/Figure3_DIS_RD.jpg`, `Figures/Adjusted_Risk_Discont_Combined.jpg` | Figure 3 |
-| `Figures/Unadjusted_*_KM_*.jpg`, `Tables/Unadjusted_Risk_30_365_Days.csv` | eFigures 3-4, Results text |
-| `Tables/sa_eTables_4_7.xlsx`, `.docx` | eTables 4-7 |
-| `Tables/sa_geo_*.csv` | eMethods 3 |
-| `PScore/*.rds`, `Risk/*.rds` | Intermediate objects |
-
-Risk objects have the structure `list(od = list(curve, ci), dis = list(curve, ci))`. Each `ci` contains:
-- `risks`: `trt`, `horizon`, `risk`, `risk_lower`, `risk_upper`;
-- `contrasts`: RD and RR with 95% CIs, relative to no dose change;
-- `sim_data`: the 499 draws.
-
-## Data privacy
-
-`PScore/*.rds` files contain individual-level records (IDs, dates, outcomes). Do not commit them, or any other file derived from the linked data, to this repository. Before sharing tables or figures, check them against the data stewards' small-cell suppression rules. Suggested `.gitignore` entries:
-
-```
-Results/PScore/
-Results/Risk/
-*.sas7bdat
-*.rds
-```
-
-## Contact
-
-Momenul Haque Mondol, School of Population and Public Health, University of British Columbia.
+Random draws use `set.seed(2026)`.
 
 ## Funding
 
